@@ -57,8 +57,11 @@ Two failures are reported rather than drawn. If no atom of the model lies inside
 model and the map are not in the same frame, and the usual cause is a wrong origin. If the map
 has no variation at all, it is empty or the wrong file. A level that falls in the noise, which
 would produce a shredded surface of hundreds of thousands of fragments, is refused with advice to
-raise it. The surface is drawn from the same grid mapping that the density scoring uses, so what
-you see is what is scored.
+raise it. With a model loaded, a large map at a sensible level is told apart from noise by the area
+drawn per atom: a molecular surface is a few square ångströms per atom and noise many times that. A
+real surface too large to draw at full sampling is drawn at a coarser sampling, up to 3 Å, and the
+log says so; every analysis still uses every voxel. The surface is drawn from the same grid mapping
+that the density scoring uses, so what you see is what is scored.
 
 **What the model leaves unexplained.** *Find unexplained density* simulates the model's density on
 the map's own grid, with the same kernel the density scoring uses, scales it to the map by least
@@ -69,6 +72,15 @@ glycosylation sequon. By default the tool finds the resolution at which the mode
 map instead of relying on the value you enter, because a wrong resolution leaves halos round every
 atom. It cannot say what unexplained density is: a glycan, a ligand, an ion, a misplaced side chain,
 an unmodelled loop and a partner subunit all look alike here.
+
+**Half-maps.** Without them, the level a piece must exceed is set by the spread of the difference
+map itself, and a sharpened map or any mismatch between model and map inflates that spread unevenly.
+*Load half-maps (two files)*, after the map, gives the analysis the two independent half-maps that
+most EMDB entries deposit alongside the primary map. It then works on their average, takes the noise
+at each point from their difference, which holds nothing but noise, and lists a piece only if it is
+larger than any piece that the noise alone produces at the same level. Pure noise is therefore
+expected to give no listed piece, and the results say how the level was set. Loading a different map
+clears the half-maps.
 
 **Q-scores.** *Score density support* now also reports the Q-score of every atom: how well it sits
 at the centre of its own density peak, from map values sampled out to 2 Å and correlated against a

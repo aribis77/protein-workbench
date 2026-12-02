@@ -782,7 +782,11 @@ END
         <label class="chk"><input type="checkbox" id="mapzone"> Set density beyond the margin from every atom to zero</label>
         <div class="row" style="margin-top:8px">
           <button id="btnunexpl" disabled>Find unexplained density</button>
+          <button id="btnhalves" disabled>Load half-maps (two files)</button>
         </div>
+        <input type="file" id="halffiles" accept=".map,.mrc,.ccp4,.gz" multiple style="display:none">
+        <label class="chk"><input type="checkbox" id="unexhalves" disabled> Take the noise level from the half-maps</label>
+        <div class="sub" id="halfinfo" style="margin:2px 0 6px">With the two half-maps of the map, unexplained density is judged against the noise they show, not against the difference map itself.</div>
         <div class="row">
           <label class="field"><span>Difference level (σ)</span><input type="number" id="unexlevel" value="3" step="0.5" min="1"></label>
           <label class="field"><span>Smallest piece (Å³)</span><input type="number" id="unexmin" value="30" step="10" min="5"></label>
@@ -4471,7 +4475,8 @@ async function mapShow(){
   ST.mapShown=true; $("#btnmaphide").disabled=false;
   let msg=`Contour at ${sig} \u03C3 (${level.toPrecision(3)}): ${R.triangles.toLocaleString("en-US")} triangles`+
     (ST.wt?` within ${carve} \u00C5 of the model`:` over the whole map`)+
-    (R.step>1?`, sampled every ${R.step} voxels because the map is large`:"")+`, ${ms} ms.`;
+    (R.coarsened?`, sampled every ${R.step} voxels (${R.coarsened.spacing.toFixed(1)} \u00C5) so that a surface this large can be drawn; `+
+      `scoring and every analysis still use every voxel`:R.step>1?`, sampled every ${R.step} voxels because the map is large`:"")+`, ${ms} ms.`;
   if(R.dust && R.dust.removed>0)
     msg+=` ${R.dust.removed.toLocaleString("en-US")} small isolated specks hidden.`;
   if(cov){
@@ -4490,13 +4495,44 @@ async function mapShow(){
 }
 $("#btnunexpl").onclick=()=>unexplRun().catch(e=>log("Unexplained density: "+e.message,"err"))
   .finally(()=>busy(null));
+/* a map file's bytes, decompressed if gzipped */
+async function readMapBuffer(file){
+  let buf=await file.arrayBuffer();
+  if(/\.gz$/i.test(file.name)){
+    if(!window.DecompressionStream) throw new Error("this browser cannot decompress .gz; unzip the map first");
+    const ds=new DecompressionStream("gzip");
+    buf=await new Response(new Blob([buf]).stream().pipeThrough(ds)).arrayBuffer();
+  }
+  return buf;
+}
+$("#btnhalves").onclick=()=>$("#halffiles").click();
+$("#halffiles").onchange=e=>loadHalves([...(e.target.files||[])]);
+async function loadHalves(files){
+  if(files.length!==2){ log("Choose exactly two files: half-map 1 and half-map 2, together.","warn"); return; }
+  busy("Reading half-maps\u2026"); await nextFrame();
+  try{
+    const maps=[];
+    for(const f of files) maps.push(parseMRC(await readMapBuffer(f)));
+    const [a,b]=maps;
+    if(a.nc!==b.nc||a.nr!==b.nr||a.ns!==b.ns) throw new Error("the two files do not have the same grid, so they are not two halves of one map");
+    const same=ST.map&&ST.map.nc===a.nc&&ST.map.nr===a.nr&&ST.map.ns===a.ns;
+    ST.halves=maps;
+    $("#unexhalves").disabled=false; $("#unexhalves").checked=true;
+    $("#halfinfo").textContent=`Half-maps: ${files.map(f=>f.name).join(" and ")} \u00B7 ${a.nc}\u00D7${a.nr}\u00D7${a.ns}`+
+      (same?"":" (a different grid from the map loaded above; the analysis will use the half-maps' own average)");
+    log(`Half-maps loaded: ${files.map(f=>f.name).join(", ")}. Unexplained density will take its noise level from their difference.`,"ok");
+  }catch(err){ ST.halves=null; log("Could not read the half-maps: "+err.message,"err"); }
+  busy(null);
+}
 async function unexplRun(){
   if(!ST.map||!ST.wt){ log("Load a structure and a map first.","warn"); return; }
   const auto=$("#unexauto").checked;
   busy(auto?"Finding the resolution that best matches the map\u2026":"Simulating the model's density\u2026");
   await nextFrame();
   const t0=performance.now();
+  const useHalves=!!(ST.halves&&$("#unexhalves").checked);
   const R=unexplainedDensity(ST.wt, ST.map, {
+    halves: useHalves?ST.halves:null,
     resolution: auto ? "auto" : (+$("#mapres").value||3.0),
     level: Math.max(1,+$("#unexlevel").value||3),
     minVolume: Math.max(1,+$("#unexmin").value||30),
@@ -4533,13 +4569,24 @@ function renderUnexplained(){
       <div class="stat"><b>${R.resolution} \u00C5</b><i>${R.resolutionScan?"resolution found":"resolution given"}</i></div>
       <div class="stat"><b>${R.scale.r.toFixed(3)}</b><i>model–map correlation near atoms</i></div>
       <div class="stat"><b>${(100*R.unexplainedFraction).toFixed(1)}%</b><i>of the map's contrast left unexplained</i></div>
+      <div class="stat"><b>${R.noise&&R.noise.method==="half-maps"?"half-maps":"difference map"}</b><i>noise level taken from</i></div>
     </div>
-    <p class="sub">The model's density was simulated on the map's own grid with the same kernel the density
+    ${R.noise&&R.noise.method==="half-maps"?`<p class="sub">The two half-maps were averaged, and the model's density,
+    simulated on their grid with the same kernel the density scoring uses and scaled by least squares on points within
+    ${R.cfg.maskRadius} \u00C5 of atoms, was subtracted. What remains and the half-maps' own difference, which holds
+    only noise, were both smoothed at ${R.noise.smoothing} \u00C5, and the noise at each point was taken from the
+    half-map difference within ${R.noise.window} \u00C5. A piece is listed when it lies beyond
+    ${(R.threshold/R.sigmaD).toFixed(1)} times that local noise and is larger than any piece the noise itself produces at
+    that level: ${R.noise.largestNoisePiece.toFixed(0)} \u00C5\u00B3 here, from ${R.noise.noisePieces} pieces of pure
+    noise, so the smallest piece listed is ${R.minVolumeUsed.toFixed(0)} \u00C5\u00B3. Noise alone would therefore be
+    expected to give no listed piece. Green: density the model does not account for; red: model with nothing
+    behind it.${scan}</p>`:`<p class="sub">The model's density was simulated on the map's own grid with the same kernel the density
     scoring uses, scaled to the map by least squares on points within ${R.cfg.maskRadius} \u00C5 of atoms,
     and subtracted. Pieces of what remains, at least ${R.cfg.minVolume} \u00C5\u00B3 and beyond
     ${(R.threshold/R.sigmaD).toFixed(1)} times the spread of the difference, are listed below and drawn in
     the viewer: green where the map has density the model does not account for, red where the model has
-    nothing behind it.${scan}</p>
+    nothing behind it. The noise level here comes from the difference map itself, which a sharpened map or any
+    mismatch between model and map inflates; load the two half-maps for a level taken from the noise alone.${scan}</p>`}
     ${R.positive.length?`<h3 style="font-size:13px;margin:12px 0 6px">Density the model does not explain</h3>
     <table><thead><tr><th>#</th><th class="num">Å³</th><th class="num">peak σ</th><th class="num">Å from model</th>
       <th>Nearest residues</th><th>Notes</th></tr></thead><tbody>${R.positive.slice(0,25).map(row).join("")}</tbody></table>`:
@@ -6355,6 +6402,8 @@ async function loadMap(file){
     const M=parseMRC(buf);
     recordInput("map", file.name, new Uint8Array(buf)).catch(()=>{});
     ST.map=M; ST.support=null;
+    ST.halves=null; $("#unexhalves").checked=false; $("#unexhalves").disabled=true; $("#btnhalves").disabled=false;
+    $("#halfinfo").textContent="With the two half-maps of this map, unexplained density is judged against the noise they show, not against the difference map itself.";
     const mb=(buf.byteLength/1048576).toFixed(1);
     $("#mapinfo").textContent=`${file.name} · ${M.nc}×${M.nr}×${M.ns} · `+
       `${M.spacing.x.toFixed(2)} Å voxel · mean ${M.mean.toFixed(3)}, rms ${M.rms.toFixed(3)} · ${mb} MB`;
@@ -6852,9 +6901,38 @@ const MC_COR=[[0,0,0],[1,0,0],[1,1,0],[0,1,0],[0,0,1],[1,0,1],[1,1,1],[0,1,1]];
 /* marching tetrahedra: every cube is cut into six tetrahedra about one diagonal,
    the same way in every cube, so neighbouring cubes agree on their shared faces
    and the surface has no cracks */
+/* Too many triangles has two causes that need opposite answers. A level inside the noise
+   fills the shell with tiny closed surfaces; a large, finely sampled map at a sensible level
+   simply has a large real surface. With a model loaded the two are told apart by the area
+   drawn per atom in the shell: a molecular surface is a few square angstroms per atom, noise
+   is many times that. A real surface is drawn at a coarser sampling; noise is refused. */
 function contourMap(M, level, atoms, cfg){
+  cfg=Object.assign({maxTriangles:900000, maxAreaPerAtom:40, maxSpacing:3}, cfg||{});
+  let R=contourMapAt(M, level, atoms, cfg);
+  const tooMany=r=>!!(r.error&&/triangles/.test(r.error));
+  const pts=(atoms||[]).filter(a=>!a.water&&!a.phantom);
+  if(!tooMany(R)||!pts.length) return R;
+  const o=M.toWorld(0,0,0), e=M.toWorld(1,0,0);
+  const vox=Math.hypot(e.x-o.x,e.y-o.y,e.z-o.z)||1;
+  let st=R.step||1;
+  while(tooMany(R) && st*2*vox<=cfg.maxSpacing+1e-9){ st*=2; R=contourMapAt(M, level, atoms, {...cfg, minStep:st}); }
+  if(tooMany(R)) return {...R, error:`that level gives more than ${cfg.maxTriangles.toLocaleString("en-US")} triangles `+
+    `even when the map is sampled every ${st} voxels (${(st*vox).toFixed(1)} \u00C5); raise the level or narrow the shell`};
+  let area=0; const P=R.positions;
+  for(let i=0;i<P.length;i+=9){
+    const ux=P[i+3]-P[i], uy=P[i+4]-P[i+1], uz=P[i+5]-P[i+2], wx=P[i+6]-P[i], wy=P[i+7]-P[i+1], wz=P[i+8]-P[i+2];
+    area+=0.5*Math.hypot(uy*wz-uz*wy, uz*wx-ux*wz, ux*wy-uy*wx);
+  }
+  const perAtom=area/Math.max(1,R.atomsInMap);
+  if(perAtom>cfg.maxAreaPerAtom) return {...R, positions:new Float32Array(0), normals:new Float32Array(0),
+    error:`at this level the surface around the model is ${perAtom.toFixed(0)} \u00C5\u00B2 per atom, many times a molecular `+
+      `surface, so the level lies inside the noise; raise the level`};
+  R.coarsened={step:st, spacing:st*vox, areaPerAtom:perAtom};
+  return R;
+}
+function contourMapAt(M, level, atoms, cfg){
   cfg=Object.assign({carve:6, maxTriangles:900000, maxVoxels:12e6, dust:true,
-    dustFraction:0.02, minPiece:6}, cfg||{});
+    dustFraction:0.02, minPiece:6, minStep:1}, cfg||{});
   const {nc,nr,ns,data}=M;
   const w0=M.toWorld(0,0,0);
   const sub3=(a,b)=>({x:a.x-b.x,y:a.y-b.y,z:a.z-b.z});
@@ -6889,7 +6967,7 @@ function contourMap(M, level, atoms, cfg){
   }
   const nvox=(box.c1-box.c0+1)*(box.r1-box.r0+1)*(box.s1-box.s0+1);
   /* the working lattice is kept to a size a browser can hold, coarser for very large maps */
-  const st = Math.max(1, Math.ceil(Math.cbrt(nvox/cfg.maxVoxels)));
+  const st = Math.max(cfg.minStep||1, Math.ceil(Math.cbrt(nvox/cfg.maxVoxels)));
   const cEnd=Math.min(box.c1+st,nc-1), rEnd=Math.min(box.r1+st,nr-1), sEnd=Math.min(box.s1+st,ns-1);
   const Lc=Math.floor((cEnd-box.c0)/st)+1, Lr=Math.floor((rEnd-box.r0)/st)+1, Ls=Math.floor((sEnd-box.s0)/st)+1;
   const LcLr=Lc*Lr;
@@ -7142,18 +7220,96 @@ function simulateOnBox(S, M, B, resolution, maskRadius){
   });
   return {model, near, voxelVolume:lc*lr*ls, lengths:[lc,lr,ls]};
 }
+/* separable Gaussian smoothing of a box; widths in voxels along each axis */
+function blurBox(src, nx, ny, nz, sv){
+  let a=Float32Array.from(src), b=new Float32Array(src.length);
+  const dims=[nx,ny,nz], strides=[1,nx,nx*ny];
+  for(let ax=0;ax<3;ax++){
+    const sg=sv[ax]; if(!(sg>0.3)) continue;
+    const R=Math.ceil(3*sg), w=new Float64Array(2*R+1);
+    for(let t=-R;t<=R;t++) w[t+R]=Math.exp(-t*t/(2*sg*sg));
+    const n=dims[ax], st=strides[ax];
+    for(let idx=0; idx<a.length; idx++){
+      const p=Math.floor(idx/st)%n;
+      let acc=0, ws=0;
+      const lo=Math.max(-R,-p), hi=Math.min(R,n-1-p);
+      for(let t=lo;t<=hi;t++){ acc+=w[t+R]*a[idx+t*st]; ws+=w[t+R]; }
+      b[idx]=acc/ws;
+    }
+    const tmp=a; a=b; b=tmp;
+  }
+  return a;
+}
+/* mean over a window of half-width h voxels along each axis, by running sums */
+function windowMean(src, nx, ny, nz, h){
+  let a=Float64Array.from(src), b=new Float64Array(src.length);
+  const dims=[nx,ny,nz], strides=[1,nx,nx*ny];
+  for(let ax=0;ax<3;ax++){
+    const n=dims[ax], st=strides[ax], H=Math.max(0,Math.round(h[ax])), pre=new Float64Array(n+1);
+    for(let L=0; L<a.length; L++){
+      if(Math.floor(L/st)%n!==0) continue;
+      for(let p=0;p<n;p++) pre[p+1]=pre[p]+a[L+p*st];
+      for(let p=0;p<n;p++){ const lo=Math.max(0,p-H), hi=Math.min(n-1,p+H); b[L+p*st]=(pre[hi+1]-pre[lo])/(hi-lo+1); }
+    }
+    const tmp=a; a=b; b=tmp;
+  }
+  return a;
+}
+/* sizes, in voxels, of the connected pieces of a field beyond a level in one sign */
+function pieceSizes(Z, nx, ny, nz, thr, sign){
+  const N=Z.length, seen=new Uint8Array(N), queue=new Int32Array(N), out=[], nxy=nx*ny;
+  for(let s0=0;s0<N;s0++){
+    if(seen[s0]||sign*Z[s0]<thr) continue;
+    let qn=0, h=0; queue[qn++]=s0; seen[s0]=1;
+    while(h<qn){
+      const cur=queue[h++], i=cur%nx, j=Math.floor(cur/nx)%ny, k=Math.floor(cur/nxy);
+      if(i>0   &&!seen[cur-1]  &&sign*Z[cur-1]>=thr)  { seen[cur-1]=1;   queue[qn++]=cur-1; }
+      if(i<nx-1&&!seen[cur+1]  &&sign*Z[cur+1]>=thr)  { seen[cur+1]=1;   queue[qn++]=cur+1; }
+      if(j>0   &&!seen[cur-nx] &&sign*Z[cur-nx]>=thr) { seen[cur-nx]=1;  queue[qn++]=cur-nx; }
+      if(j<ny-1&&!seen[cur+nx] &&sign*Z[cur+nx]>=thr) { seen[cur+nx]=1;  queue[qn++]=cur+nx; }
+      if(k>0   &&!seen[cur-nxy]&&sign*Z[cur-nxy]>=thr){ seen[cur-nxy]=1; queue[qn++]=cur-nxy; }
+      if(k<nz-1&&!seen[cur+nxy]&&sign*Z[cur+nxy]>=thr){ seen[cur+nxy]=1; queue[qn++]=cur+nxy; }
+    }
+    out.push(qn);
+  }
+  return out;
+}
+const medianOfSample=(arr, max=200000)=>{
+  if(!arr.length) return NaN;
+  const step=Math.max(1,Math.floor(arr.length/max)), smp=[];
+  for(let i=0;i<arr.length;i+=step) smp.push(arr[i]);
+  smp.sort((x,y)=>x-y); return smp[smp.length>>1];
+};
+/* Unexplained density. Without half-maps, the noise level is the spread of the difference
+   map itself, which a sharpened map or any systematic mismatch inflates unevenly. With the two
+   independent half-maps, the analysis works on their average, takes the noise at each point from
+   their difference (which holds only noise), and accepts a piece only if it is larger than any
+   piece that the noise alone produces at the same level. */
 function unexplainedDensity(S, M, cfg){
   cfg=Object.assign({resolution:3.0, margin:8, level:3, maskRadius:2.5, minVolume:30,
-    negative:true, maxBoxVoxels:40e6}, cfg||{});
+    negative:true, maxBoxVoxels:40e6, halves:null}, cfg||{});
+  let H=null;
+  if(cfg.halves){
+    const [h1,h2]=cfg.halves;
+    if(!h1||!h2) throw new Error("two half-maps are needed");
+    if(h1.nc!==h2.nc||h1.nr!==h2.nr||h1.ns!==h2.ns) throw new Error("the two half-maps do not have the same grid");
+    const p=h1.toWorld(0,0,0), q=h2.toWorld(0,0,0), p1=h1.toWorld(1,1,1), q1=h2.toWorld(1,1,1);
+    if(Math.hypot(p.x-q.x,p.y-q.y,p.z-q.z)>0.01||Math.hypot(p1.x-q1.x,p1.y-q1.y,p1.z-q1.z)>0.01)
+      throw new Error("the two half-maps are not on the same grid origin and spacing");
+    H=[h1,h2]; M=h1;
+  }
   const atoms=S.atoms.filter(a=>!a.water&&!a.phantom);
   const B=boxAround(M, atoms, cfg.margin);
   if(!B) throw new Error("no atom of the model lies inside this map; they do not share a frame");
   if(B.nx*B.ny*B.nz>cfg.maxBoxVoxels)
     throw new Error(`the region around the model is ${(B.nx*B.ny*B.nz/1e6).toFixed(0)} million voxels, `+
       `more than this can hold; analyse a single chain or a smaller region`);
-  const N=B.nx*B.ny*B.nz, obs=new Float32Array(N);
-  for(let k=0;k<B.nz;k++)for(let j=0;j<B.ny;j++)for(let i=0;i<B.nx;i++)
-    obs[i+B.nx*(j+B.ny*k)]=M.data[(B.c0+i)+M.nc*((B.r0+j)+M.nr*(B.s0+k))];
+  const N=B.nx*B.ny*B.nz, obs=new Float32Array(N), half=H?new Float32Array(N):null;
+  for(let k=0;k<B.nz;k++)for(let j=0;j<B.ny;j++)for(let i=0;i<B.nx;i++){
+    const src=(B.c0+i)+M.nc*((B.r0+j)+M.nr*(B.s0+k)), dst=i+B.nx*(j+B.ny*k);
+    if(H){ const u=H[0].data[src], v=H[1].data[src]; obs[dst]=(u+v)/2; half[dst]=(u-v)/2; }
+    else obs[dst]=M.data[src];
+  }
   /* least-squares scale of model to map on voxels near atoms */
   const fit=sim=>{
     let n=0,sx=0,sy=0,sxx=0,sxy=0,syy=0;
@@ -7190,6 +7346,37 @@ function unexplainedDensity(S, M, cfg){
      spread would still pick out shapes in it. */
   const floor=0.02*F.sigmaNear;
   const threshold=Math.max(cfg.level*sigmaD, floor);
+  /* the field the pieces are taken from, in units of the noise, and the level in those units */
+  let Z, thrZ, minVol=cfg.minVolume, noise={method:"difference map"}, sigOut=sigmaD;
+  if(!H){
+    Z=new Float32Array(N); for(let i=0;i<N;i++) Z[i]=(D[i]-dm)/sigmaD;
+    thrZ=threshold/sigmaD;
+  } else {
+    const Lv=sim.lengths, smooth=resolution/4, win=Math.max(4,2*resolution);
+    const sv=Lv.map(l=>smooth/l), hv=Lv.map(l=>win/l);
+    const Ds=blurBox(D,B.nx,B.ny,B.nz,sv), Ns=blurBox(half,B.nx,B.ny,B.nz,sv);
+    /* the solvent baseline, from voxels the model does not reach */
+    let mmax=0; for(let i=0;i<N;i++) if(sim.model[i]>mmax) mmax=sim.model[i];
+    const solvent=[]; for(let i=0;i<N;i++) if(!sim.near[i]&&sim.model[i]<1e-3*mmax) solvent.push(Ds[i]);
+    const base=solvent.length>100?medianOfSample(solvent):0;
+    const sq=new Float32Array(N); for(let i=0;i<N;i++) sq[i]=Ns[i]*Ns[i];
+    const loc=windowMean(sq,B.nx,B.ny,B.nz,hv);
+    const nearSig=[]; for(let i=0;i<N;i++) if(sim.near[i]) nearSig.push(Math.sqrt(loc[i]));
+    const med=medianOfSample(nearSig);
+    if(!(med>0)) throw new Error("the two half-maps are identical near the model, so they carry no noise estimate; are they the same file?");
+    const fl=0.5*med;
+    Z=new Float32Array(N); const ZN=new Float32Array(N);
+    for(let i=0;i<N;i++){ const sg=Math.max(Math.sqrt(loc[i]),fl); Z[i]=(Ds[i]-base)/sg; ZN[i]=Ns[i]/sg; }
+    thrZ=cfg.level;
+    const sizes=pieceSizes(ZN,B.nx,B.ny,B.nz,thrZ,+1).concat(cfg.negative?pieceSizes(ZN,B.nx,B.ny,B.nz,thrZ,-1):[]);
+    let largest=0; sizes.forEach(n=>{ if(n>largest) largest=n; });
+    const largestVol=largest*sim.voxelVolume;
+    minVol=Math.max(cfg.minVolume, largestVol);
+    sigOut=med;
+    noise={method:"half-maps", smoothing:+smooth.toFixed(2), window:+win.toFixed(1), sigmaMedian:med,
+      baseline:base, noisePieces:sizes.length, largestNoisePiece:+largestVol.toFixed(1)};
+  }
+  noise.minVolumeUsed=+minVol.toFixed(1);
   /* connected pieces of difference beyond the level, in either sign */
   const atomGrid=makeGrid(atoms, 6.0);
   const box=Object.assign({}, B);
@@ -7197,22 +7384,22 @@ function unexplainedDensity(S, M, cfg){
   const sequonAsn=new Set();
   try{ (findSequons(S)||[]).forEach(q=>sequonAsn.add(q.asn.ridx)); }catch(e){}
   const pieces=(sign)=>{
-    const thr=threshold, seen=new Uint8Array(N), out=[];
+    const seen=new Uint8Array(N), out=[];
     const queue=new Int32Array(N);
     for(let start=0;start<N;start++){
-      if(seen[start]||sign*(D[start]-dm)<thr) continue;
+      if(seen[start]||sign*Z[start]<thrZ) continue;
       let qn=0, head=0; queue[qn++]=start; seen[start]=1;
       while(head<qn){
         const cur=queue[head++], i=cur%B.nx, j=Math.floor(cur/B.nx)%B.ny, k=Math.floor(cur/(B.nx*B.ny));
         const nb=[[i>0,cur-1],[i<B.nx-1,cur+1],[j>0,cur-B.nx],[j<B.ny-1,cur+B.nx],
                   [k>0,cur-B.nx*B.ny],[k<B.nz-1,cur+B.nx*B.ny]];
-        for(const [ok,v] of nb) if(ok&&!seen[v]&&sign*(D[v]-dm)>=thr){ seen[v]=1; queue[qn++]=v; }
+        for(const [ok,v] of nb) if(ok&&!seen[v]&&sign*Z[v]>=thrZ){ seen[v]=1; queue[qn++]=v; }
       }
       const vol=qn*sim.voxelVolume;
-      if(vol<cfg.minVolume) continue;
+      if(vol<minVol) continue;
       let peak=0, wsum=0, cx=0, cy=0, cz=0;
       const vox=Array.from(queue.subarray(0,qn));
-      vox.forEach(v=>{ const z=sign*(D[v]-dm)/sigmaD; if(z>peak) peak=z;
+      vox.forEach(v=>{ const z=sign*Z[v]; if(z>peak) peak=z;
         const i=v%B.nx, j=Math.floor(v/B.nx)%B.ny, k=Math.floor(v/(B.nx*B.ny)), w=toWorld(i,j,k);
         cx+=w.x*z; cy+=w.y*z; cz+=w.z*z; wsum+=z; });
       const centroid={x:cx/wsum,y:cy/wsum,z:cz/wsum};
@@ -7236,17 +7423,18 @@ function unexplainedDensity(S, M, cfg){
   const positive=pieces(+1), negative=cfg.negative?pieces(-1):[];
   /* a field for contouring that holds only the reported pieces */
   const shapeOf=list=>{ const f=new Float32Array(N); list.forEach(p=>p.voxels.forEach(v=>{
-      f[v]=p.sign*(D[v]-dm)/sigmaD; }));
+      f[v]=p.sign*Z[v]; }));
     /* neighbours keep their real values so the surface interpolates properly */
     list.forEach(p=>p.voxels.forEach(v=>{
       const i=v%B.nx, j=Math.floor(v/B.nx)%B.ny, k=Math.floor(v/(B.nx*B.ny));
       [[i>0,v-1],[i<B.nx-1,v+1],[j>0,v-B.nx],[j<B.ny-1,v+B.nx],[k>0,v-B.nx*B.ny],[k<B.nz-1,v+B.nx*B.ny]]
-        .forEach(([ok,u])=>{ if(ok&&f[u]===0) f[u]=Math.min(threshold/sigmaD-1e-3, p.sign*(D[u]-dm)/sigmaD); });
+        .forEach(([ok,u])=>{ if(ok&&f[u]===0) f[u]=Math.min(thrZ-1e-3, p.sign*Z[u]); });
     }));
     return {nc:B.nx, nr:B.ny, ns:B.nz, data:f, toWorld,
       toIndex:p=>{ const q=M.toIndex(p); return {c:q.c-B.c0, r:q.r-B.r0, s:q.s-B.s0}; }};
   };
-  return {cfg, resolution, resolutionScan:scan, scale:{a, b, r:rFit}, sigmaD, threshold,
+  return {cfg, resolution, resolutionScan:scan, scale:{a, b, r:rFit}, sigmaD:sigOut, threshold:thrZ*sigOut,
+    noise, minVolumeUsed:minVol,
     unexplainedFraction:sigmaD/(F.sigmaNear||1), box, voxelVolume:sim.voxelVolume,
     positive, negative, fieldPositive:shapeOf(positive), fieldNegative:shapeOf(negative)};
 }
@@ -12311,7 +12499,11 @@ function buildReportPDF(){
       `atoms (correlation ${U.scale.r.toFixed(3)}) and subtracted. ${(100*U.unexplainedFraction).toFixed(1)} per cent of `+
       `the map's contrast near the model is left unexplained. ${U.positive.length} piece(s) of density the model does `+
       `not account for, and ${U.negative.length} region(s) of model with nothing behind it, exceed `+
-      `${(U.threshold/U.sigmaD).toFixed(1)} times the spread of the difference and ${U.cfg.minVolume} A3. This cannot `+
+      (U.noise&&U.noise.method==="half-maps"
+        ?`${(U.threshold/U.sigmaD).toFixed(1)} times the local noise measured from the difference of the two half-maps, `+
+         `and are larger than any piece that noise alone produced at that level (${U.minVolumeUsed.toFixed(0)} A3). This cannot `
+        :`${(U.threshold/U.sigmaD).toFixed(1)} times the spread of the difference and ${U.cfg.minVolume} A3, the noise level `+
+         `being taken from the difference map itself rather than from half-maps. This cannot `)+
       `say what unexplained density is: a glycan, ligand, ion, misplaced side chain, unmodelled loop or partner `+
       `subunit look alike here.`,{});
     if(U.positive.length) d.table(["#","Volume (A3)","Peak (sigma)","From model (A)","Nearest residues"],
@@ -12678,7 +12870,7 @@ $("#btnreport").onclick=()=>{
       joins:ST.fit.joins.map(j=>({from:j.from.key, to:j.to.key, distance:+j.distance.toFixed(3)}))}:null),
     unexplained: section("unexplained", ()=> ST.unex?{resolution:ST.unex.resolution,
       resolutionScan:ST.unex.resolutionScan, scale:ST.unex.scale, unexplainedFraction:ST.unex.unexplainedFraction,
-      level:ST.unex.cfg.level, minVolume:ST.unex.cfg.minVolume,
+      level:ST.unex.cfg.level, minVolume:ST.unex.minVolumeUsed, noise:ST.unex.noise,
       positive:ST.unex.positive.map(p=>({volume:+p.volume.toFixed(1), peakSigma:+p.peak.toFixed(2),
         centroid:p.centroid, distanceFromModel:+p.distanceFromModel.toFixed(2), glycanSite:p.glycanSite,
         residues:p.residues.map(x=>x.r.key)})),

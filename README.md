@@ -1,6 +1,6 @@
 # The Protein Workbench
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23021531.svg)](https://doi.org/10.5281/zenodo.23021531)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23021241.svg)](https://doi.org/10.5281/zenodo.23021241)
 
 A structural analysis workbench that runs entirely in a browser. One self-contained
 HTML file: no installation, no server, no account, and coordinates are processed locally unless the user explicitly uses a remote retrieval feature.
@@ -149,7 +149,8 @@ network is the isotropic form. Compressed XTC trajectories are not read; convert
 Map fitting is a local refinement from where the model starts, not a global search. The
 unexplained-density analysis compares the map with a density simulated from the model,
 including its B-factors, so a model whose B-factors do not describe the map can leave
-differences that are not missing atoms. AFM fitting models the tip's shape but not its force:
+differences that are not missing atoms; with half-maps loaded, the noise level is taken from them
+rather than from the difference map. AFM fitting models the tip's shape but not its force:
 real molecules are compressed and flattened on the surface, which lowers measured heights by an
 amount no setting here supplies, and the flexible fit can only follow motions the network's
 softest modes contain.
@@ -163,7 +164,7 @@ restated in the tool at the point where the result appears.
 ## Citing
 
 A manuscript is in preparation. Until it appears, please cite the archived software
-release: Biswas, A. *The Protein Workbench* (v1.1.0). Zenodo. https://doi.org/10.5281/zenodo.23021531
+release: Biswas, A. *The Protein Workbench* (v1.3.0). Zenodo. https://doi.org/10.5281/zenodo.23021241
 GitHub also renders `CITATION.cff` as a "Cite this repository" button.
 
 ## Licence
